@@ -621,7 +621,8 @@ function ManageBillsContent() {
         const isOccupiedInCycle = resolvedTenantName !== null
 
         // แถบแจ้งย้ายออกเฉพาะรอบที่แจ้งย้ายออกเป็นต้นไป — รอบก่อนหน้าดู/จดมิเตอร์ได้ตามปกติ
-        const hasNotifiedCheckout = isCheckoutNoticeCycle(r, cycle)
+        // บิลที่ออกไปก่อนแจ้งย้ายออกต้องยังเห็นและจัดการได้ (รับชำระ/ยกเลิก) จึงขึ้นแถบเฉพาะห้องที่ไม่มีบิล
+        const hasNotifiedCheckout = !roomBill && isCheckoutNoticeCycle(r, cycle)
 
         const fallbacks = getFallbackPrevReadings(roomId, cycle)
         const hasPrevMeterElec = !!(prevMeter && prevMeter.elecCurr !== "" && prevMeter.elecCurr !== null && prevMeter.elecCurr !== undefined)

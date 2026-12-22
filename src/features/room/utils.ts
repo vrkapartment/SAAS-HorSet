@@ -142,3 +142,15 @@ export function isCheckoutNoticeCycle(
   if (!room.checkoutDate) return true
   return billingCycle >= room.checkoutDate.substring(0, 7)
 }
+
+/** วันนี้ตามเวลาไทย (YYYY-MM-DD) — toISOString() เฉย ๆ จะได้เมื่อวานในช่วงก่อน 7 โมงเช้า */
+export function todayInThailand(now: Date = new Date()): string {
+  return new Date(now.getTime() + 7 * 60 * 60 * 1000).toISOString().slice(0, 10)
+}
+
+/** วันที่รูปแบบ YYYY-MM-DD ที่มีอยู่จริงในปฏิทิน (กันค่าที่ยังพิมพ์ปีไม่ครบ) */
+export function isValidDateString(value: string): boolean {
+  if (!/^2\d{3}-\d{2}-\d{2}$/.test(value)) return false
+  const parsed = new Date(`${value}T00:00:00Z`)
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
+}
