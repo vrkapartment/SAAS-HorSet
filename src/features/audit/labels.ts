@@ -146,7 +146,6 @@ export const FIELD_LABELS: Record<string, string> = {
   line_user_id: "บัญชี LINE ผู้เช่า",
   lease_start: "วันเริ่มสัญญา",
   lease_end: "วันสิ้นสุดสัญญา",
-  move_out_date: "วันที่แจ้งย้ายออก",
   deposit_paid: "เงินประกันที่ชำระ",
   waive_electric_min: "ยกเว้นหน่วยไฟขั้นต่ำ",
   waive_water_min: "ยกเว้นหน่วยน้ำขั้นต่ำ",

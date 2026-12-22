@@ -39,10 +39,15 @@ import {
   Coins,
   Zap,
   Droplet,
-  ArrowRightLeft
+  ArrowRightLeft,
+  FileText,
+  MessageCircle,
+  RotateCcw
 } from "lucide-react"
 import RoomTransferModal from "@/features/tenant/components/RoomTransferModal"
-import { 
+import RevertCheckoutModal from "@/features/tenant/components/RevertCheckoutModal"
+import { RENT_WAIVED_LABEL, buildSettlementDocument, type CheckoutSettlement } from "@/features/tenant/checkout-settlement"
+import {
   getRooms, 
   createRoom, 
   updateRoom, 
@@ -67,8 +72,6 @@ import {
   createTenant, 
   deleteTenant, 
   updateTenant,
-  notifyMoveOut,
-  cancelMoveOutNotice,
   getCancelledContracts,
   saveCancelledContract,
   deleteCancelledContract,
@@ -78,7 +81,7 @@ import {
 } from "@/features/tenant/actions"
 import { useWorkspaceData } from "@/context/WorkspaceDataContext"
 import { getFinanceSettings, type FinanceSettings } from "@/features/finance/actions"
-import { isValidDateString, todayInThailand } from "@/features/room/move-out"
+import { isValidDateString, todayInThailand } from "@/features/room/utils"
 import { calculateDepositProration, checkIfBreakContract, computeStandardDeposit } from "@/features/room/deposit-calculator"
 import { getCurrentUserProfileClient } from "@/features/auth/client"
 import { DEFAULT_STAFF_PERMISSIONS } from "@/features/permissions/types"
@@ -107,8 +110,6 @@ interface RoomItem {
   lineUserId?: string | null
   leaseStart?: string | null
   leaseEnd?: string | null
-  /** วันย้ายออกที่แจ้งไว้ — มีค่าเฉพาะห้องที่รอคืนเงินประกัน */
-  moveOutDate?: string | null
   roomTypeId: string | null
   roomTypeName: string
   waiveElectricMin?: boolean
@@ -116,6 +117,8 @@ interface RoomItem {
   extraExpenses?: { name: string; amount: number }[]
   depositPaid?: number | null
   buildingId?: string | null
+  /** วันย้ายออกที่แจ้งไว้ (YYYY-MM-DD) — มีค่าเฉพาะห้องที่รอคืนเงินประกัน */
+  checkoutDate?: string | null
 }
 
 interface RoomTypeItem {
@@ -163,6 +166,14 @@ function RoomsContent() {
   const [hasEditPermission, setHasEditPermission] = useState(true)
   // ย้ายห้องจำกัดสิทธิ์เฉพาะ Admin/Super Admin เท่านั้น (เข้มกว่า hasEditPermission ทั่วไป เพราะแตะเงินประกัน)
   const [isAdminOrSuper, setIsAdminOrSuper] = useState(false)
+  // ยกเลิกการคืนห้องเฉพาะ Admin ของหอ (ไม่รวม Super Admin) เพราะต้องยืนยันด้วยรหัสผ่าน Admin ของหอนั้น
+  const [isWorkspaceAdmin, setIsWorkspaceAdmin] = useState(false)
+  const [revertTarget, setRevertTarget] = useState<{ id: string; roomNumber: string; tenantName: string } | null>(null)
+  // ใบสรุปการย้ายออก — สิทธิ์เดียวกับปุ่ม PDF / ส่ง LINE ของบิลค่าเช่า
+  const [canDownloadPdf, setCanDownloadPdf] = useState(false)
+  const [canSendLine, setCanSendLine] = useState(false)
+  const [settlementPdfLoadingId, setSettlementPdfLoadingId] = useState<string | null>(null)
+  const [settlementLineSendingId, setSettlementLineSendingId] = useState<string | null>(null)
   const [transferModalOpen, setTransferModalOpen] = useState(false)
 
   // CSV Import States
@@ -184,8 +195,11 @@ function RoomsContent() {
           const profile = res.data
           const isUserAdminOrSuper = profile.role === "admin" || profile.role === "super_admin"
           setIsAdminOrSuper(isUserAdminOrSuper)
+          setIsWorkspaceAdmin(profile.role === "admin")
           if (isUserAdminOrSuper) {
             setHasEditPermission(true)
+            setCanDownloadPdf(true)
+            setCanSendLine(true)
           } else {
             let perms = profile.permissions
             if (typeof perms === "string") {
@@ -194,6 +208,8 @@ function RoomsContent() {
             const defaultPerms = DEFAULT_STAFF_PERMISSIONS
             const userPerms = { ...defaultPerms, ...perms }
             setHasEditPermission(!!userPerms.manage_rooms_tenants_edit)
+            setCanDownloadPdf(!!userPerms.billing_download_pdf)
+            setCanSendLine(!!userPerms.billing_send_line)
           }
         }
       } catch (err) {
@@ -323,6 +339,8 @@ function RoomsContent() {
   const [refundError, setRefundError] = useState<string | null>(null)
   const [refundSubmitting, setRefundSubmitting] = useState(false)
   const [editingCancelledContractId, setEditingCancelledContractId] = useState<string | null>(null)
+  // รายละเอียดใบสรุปเดิมของรายการที่กำลังแก้ประวัติ — คงส่วนที่ไม่ได้แก้ (ค่าน้ำ-ไฟ/จำนวนวัน) ไว้ตอนบันทึก
+  const [editingSettlement, setEditingSettlement] = useState<CheckoutSettlement | null>(null)
   const [historicalRentDeduction, setHistoricalRentDeduction] = useState<number | "">(0)
   const [historicalUtilitiesDeduction, setHistoricalUtilitiesDeduction] = useState<number | "">(0)
   const [isHistoricalBreach, setIsHistoricalBreach] = useState<boolean>(false)
@@ -1394,8 +1412,12 @@ function RoomsContent() {
     setCheckoutError(null)
 
     try {
-      // เข้าคิวรอคืนเงินประกันทันทีทั้งวันนี้และล่วงหน้า — ไม่แตะวันสิ้นสุดสัญญา (ดู features/room/move-out.ts)
-      const res = await notifyMoveOut(selectedRoom.tenantId, selectedRoom.id, checkoutDate)
+      // เข้าคิวรอคืนเงินประกันทันทีทั้งวันนี้และล่วงหน้า วันที่เก็บที่ rooms.checkout_date
+      //
+      // ⚠️ ห้ามเขียนทับ lease_end: ใช้ตัดสินว่าผู้เช่าอยู่ครบสัญญาหรือไม่ตอนคืนเงินประกัน
+      // เดิมกรณีล่วงหน้าเขียนทับ คนที่ออกก่อนกำหนดจึงกลายเป็นครบสัญญา ห้องไม่เข้าคิว และยังออกบิลได้
+      const { updateRoomStatus } = await import("@/features/room/actions")
+      const res = await updateRoomStatus(selectedRoom.id, "Pending_Refund", checkoutDate)
       if (res.success) {
         showToast(t("rooms.toasts.moved_to_pending_refund").replace("{roomNumber}", selectedRoom.roomNumber), "success")
         setCheckoutModalOpen(false)
@@ -1421,7 +1443,7 @@ function RoomsContent() {
    * ห้องปลายทางของการย้ายห้อง ค่าน้ำ-ไฟของห้องเดิมจะไม่ถูกยกเข้าบิลใบไหนเลย
    * (qa:db จับได้ แต่กันตั้งแต่ต้นทางดีกว่า)
    *
-   * ปลอดภัยเพราะการแจ้งย้ายออกไม่ได้เขียนอะไรนอกจากสถานะห้องกับวันย้ายออก — ไม่มีบิล ไม่มีสัญญายกเลิก
+   * ปลอดภัยเพราะการแจ้งย้ายออกไม่ได้เขียนอะไรนอกจากสถานะห้อง — ไม่มีบิล ไม่มีสัญญายกเลิก
    * ไม่มีเลขมิเตอร์ถูกบันทึก จนกว่าจะกดยืนยันในหน้าคืนเงินประกัน
    */
   const handleCancelPendingRefund = async (room: RoomItem) => {
@@ -1438,8 +1460,8 @@ function RoomsContent() {
 ข้อมูลผู้เช่าและเงินประกันไม่ถูกแตะต้อง`
     )) return
 
-    if (!room.tenantId) return
-    const res = await cancelMoveOutNotice(room.tenantId, room.id)
+    const { updateRoomStatus } = await import("@/features/room/actions")
+    const res = await updateRoomStatus(room.id, "occupied")
     if (res.success) {
       showToast(`ยกเลิกการแจ้งย้ายออกของห้อง ${room.roomNumber} แล้ว`, "success")
       await loadData(true)
@@ -1454,9 +1476,12 @@ function RoomsContent() {
     setIsHistoricalBreach(false)
     setRefundingRoom(room)
     setRefundError(null)
-    // ใช้วันที่แจ้งไว้ ถ้าไม่มี (แจ้งไว้ก่อนระบบเก็บวันย้ายออก) ใช้วันนี้
-    const initialDate = room.moveOutDate || todayInThailand()
-    setRefundCheckoutDate(initialDate)
+    // วันย้ายออก = วันที่แจ้งไว้ตอนแจ้งย้ายออก ไม่ใช่วันที่เปิดหน้านี้
+    // ค่าเช่าตามสัดส่วน, รอบมิเตอร์ที่ปิด และวันที่ในสัญญายกเลิก คิดจากวันนี้ทั้งหมด —
+    // เดิมใช้วันปัจจุบัน ถ้าคืนเงินประกันช้ากว่าวันย้ายออกจริง ผู้เช่าจะถูกหักค่าเช่าเกิน
+    // ห้องที่ไม่มีวันที่แจ้งไว้ (ข้อมูลเก่า) ถอยไปใช้วันนี้ตามเวลาไทยเหมือนเดิม
+    const checkoutDate = room.checkoutDate || todayInThailand()
+    setRefundCheckoutDate(checkoutDate)
     setIsRentWaived(false)
     
     // ตั้งค่าบริการและค่าเสียหายอื่นเริ่มต้นเป็น "ค่าล้างแอร์" 500 บาท
@@ -1480,18 +1505,17 @@ function RoomsContent() {
     }
     setRefundDeposit(calculatedDeposit)
     
-    await loadRefundCycleContext(room, initialDate)
+    await loadRefundCycleContext(room, checkoutDate.substring(0, 7))
     setRefundModalOpen(true)
   }
 
   /**
-   * โหลดเลขมิเตอร์ตั้งต้น + คำเตือนบิลซ้ำ ของ "เดือนที่ย้ายออก" (ไม่ใช่เดือนปัจจุบัน)
+   * โหลดเลขมิเตอร์ตั้งต้น + คำเตือนบิลซ้ำของเดือนที่ย้ายออก
    * เรียกตอนเปิดหน้าคืนเงินประกัน และทุกครั้งที่เปลี่ยนวันย้ายออกข้ามเดือน
    */
-  const loadRefundCycleContext = async (room: RoomItem, dateStr: string) => {
-    const cycle = dateStr.substring(0, 7)
+  const loadRefundCycleContext = async (room: RoomItem, cycle: string) => {
     refundCycleRef.current = cycle
-    // เปลี่ยนวันเร็ว ๆ อาจได้ผลของเดือนก่อนหน้ากลับมาทีหลัง — ใช้เฉพาะผลของเดือนล่าสุดที่เลือก
+    // เปลี่ยนวันเร็ว ๆ ผลของเดือนก่อนหน้าอาจกลับมาทีหลัง — ใช้เฉพาะผลของเดือนล่าสุดที่เลือก
     const isStale = () => refundCycleRef.current !== cycle
     setLoadingMeter(true)
 
@@ -1507,6 +1531,7 @@ function RoomsContent() {
         cycle,
         getCookie("horset_current_workspace_id") || undefined
       )
+
       if (isStale()) return
 
       if (meterRes.success && meterRes.data) {
@@ -1559,9 +1584,8 @@ function RoomsContent() {
   const handleRefundCheckoutDateChange = (value: string) => {
     setRefundCheckoutDate(value)
     if (!refundingRoom || editingCancelledContractId !== null || !isValidDateString(value)) return
-    if (value.substring(0, 7) !== refundCycleRef.current) {
-      void loadRefundCycleContext(refundingRoom, value)
-    }
+    const cycle = value.substring(0, 7)
+    if (cycle !== refundCycleRef.current) void loadRefundCycleContext(refundingRoom, cycle)
   }
 
   const handleEditCancelledContract = (c: any) => {
@@ -1586,10 +1610,18 @@ function RoomsContent() {
     const wasRefundZero = Number(c.actualRefund ?? c.refundedAmount ?? 0) === 0
     setIsHistoricalBreach(wasRefundZero)
     
-    setCustomDeductions([
-      { id: "edit-1", name: "ค่าบริการและค่าปรับอื่นๆ", amount: c.deductedServices408 || 0 }
-    ])
-    
+    // รายการหักแยกตามที่บันทึกไว้ (ชื่อ + ยอด) — ถ้าผลรวมไม่ตรงยอดจริง (ข้อมูลเก่า) ถอยไปเป็นก้อนเดียวเหมือนเดิม
+    const savedItems: { name: string; amount: number }[] = c.settlement?.items ?? []
+    const savedItemsSum = savedItems.reduce((sum, item) => sum + Number(item.amount || 0), 0)
+    if (savedItems.length > 0 && Math.abs(savedItemsSum - Number(c.deductedServices408 || 0)) < 0.01) {
+      setCustomDeductions(savedItems.map((item, i) => ({ id: `edit-${i + 1}`, name: item.name, amount: item.amount })))
+    } else {
+      setCustomDeductions([
+        { id: "edit-1", name: "ค่าบริการและค่าปรับอื่นๆ", amount: c.deductedServices408 || 0 }
+      ])
+    }
+    setEditingSettlement(c.settlement ?? null)
+
     setRefundError(null)
     setRefundModalOpen(true)
   }
@@ -1632,7 +1664,7 @@ function RoomsContent() {
         setRefundError(t("rooms.toasts.fill_checkout_date"))
         return
       }
-      // ปิดบัญชีแล้วผู้เช่าออกจากระบบทันที เลขมิเตอร์ก็ถือเป็นเลขปิดห้อง — กันกดก่อนวันจริงโดยไม่ตั้งใจ
+      // ปิดบัญชีแล้วผู้เช่าออกจากระบบและห้องว่างทันที — กันกดก่อนถึงวันจริงโดยไม่ตั้งใจ
       if (refundCheckoutDate > todayInThailand() && !confirm(t("rooms.toasts.confirm_early_refund"))) return
       if (finalElec === "" || finalWater === "") {
         setRefundError(t("rooms.toasts.fill_meter_readings"))
@@ -1662,11 +1694,13 @@ function RoomsContent() {
       
       // 2. สรุปการแบ่งประเภทรายได้หักภาษีปลายงวด
       let totalUtilities408 = 0
+      const elecRate = financeSettings?.electric_rate || 7
+      const waterRate = financeSettings?.water_rate || 18
+      const elecUnits = fElec - prevElec
+      const waterUnits = fWater - prevWater
+      const elecCost = elecUnits * elecRate
+      const waterCost = waterUnits * waterRate
       if (!isHistoricalEdit) {
-        const elecUnits = fElec - prevElec
-        const waterUnits = fWater - prevWater
-        const elecCost = elecUnits * (financeSettings?.electric_rate || 7)
-        const waterCost = waterUnits * (financeSettings?.water_rate || 18)
         totalUtilities408 = elecCost + waterCost
       }
 
@@ -1728,12 +1762,51 @@ function RoomsContent() {
         cancellationPayload.closingElecCurr = fElec
         cancellationPayload.closingWaterPrev = prevWater
         cancellationPayload.closingWaterCurr = fWater
+        cancellationPayload.roomId = refundingRoom.id
+
+        // รายละเอียดสำหรับใบสรุปการย้ายออก (PDF / LINE) — ตามที่กรอกไว้ในหน้านี้
+        // ยอดเงินจริงยังเป็นคอลัมน์ deducted_* ที่ server คิดซ้ำ ส่วนนี้แค่แจกแจงที่มา
+        const settlement: CheckoutSettlement = {
+          version: 1,
+          rent: {
+            waived: isRentWaived,
+            label: isRentWaived ? RENT_WAIVED_LABEL : undefined,
+            policy: financeSettings?.checkout_policy || "DAILY_PRORATE",
+            baseRent: refundingRoom.baseRent,
+            daysStayed: typeof daysStayed === "number" ? daysStayed : null,
+            amount: Number(rentDeductionVal)
+          },
+          utilities: {
+            elec: { units: elecUnits, rate: elecRate, amount: elecCost },
+            water: { units: waterUnits, rate: waterRate, amount: waterCost }
+          },
+          items: customDeductions
+            .map(d => ({ name: String(d.name || "").trim(), amount: Number(d.amount) || 0 }))
+            .filter(d => d.name !== "" && d.amount > 0)
+        }
+        cancellationPayload.settlement = settlement
       }
       
       if (isHistoricalEdit) {
         cancellationPayload.id = editingCancelledContractId
+
+        // แก้ประวัติย้อนหลัง: บันทึกรายการหักแยกตามชื่อที่แก้ด้วย (เดิมไม่ส่ง ใบสรุปจึงรวมเป็นก้อนเดียว)
+        // ส่วนที่หน้านี้ไม่ได้แก้ (ค่าน้ำ-ไฟแยก, จำนวนวัน) ใช้ของเดิม — ใบสรุปจะเช็คผลรวมกับยอดจริงเองอีกชั้น
+        cancellationPayload.settlement = {
+          version: 1,
+          rent: {
+            ...(editingSettlement?.rent ?? {}),
+            waived: isRentWaived,
+            label: isRentWaived ? (editingSettlement?.rent.label || RENT_WAIVED_LABEL) : undefined,
+            amount: Number(rentDeductionVal)
+          },
+          utilities: editingSettlement?.utilities,
+          items: customDeductions
+            .map(d => ({ name: String(d.name || "").trim(), amount: Number(d.amount) || 0 }))
+            .filter(d => d.name !== "" && d.amount > 0)
+        } satisfies CheckoutSettlement
       }
-      
+
       const saveRes = await saveCancelledContract(wsId, cancellationPayload)
       if (!saveRes.success) {
         setRefundError(saveRes.error || t("rooms.toasts.tax_submitting_error"))
@@ -1828,6 +1901,83 @@ function RoomsContent() {
   }
 
 
+
+  // แปลงแถวประวัติเป็นใบสรุปการย้ายออก — ตัวเลขทุกบรรทัดตัดสินที่ buildSettlementDocument ที่เดียว
+  const toSettlementDocument = (c: any) => buildSettlementDocument({
+    roomNumber: c.roomNumber || "-",
+    tenantName: c.tenantName || "",
+    cancellationDate: c.cancellationDate || "",
+    depositAmount: Number(c.depositAmount || 0),
+    actualRefund: Number(c.actualRefund ?? c.refundedAmount ?? 0),
+    forfeitedAmount: Number(c.forfeitedAmount || 0),
+    deductedRent405: Number(c.deductedRent405 || 0),
+    deductedUtilities408: Number(c.deductedUtilities408 || 0),
+    deductedServices408: Number(c.deductedServices408 || 0),
+    closingElecPrev: c.closingElecPrev ?? null,
+    closingElecCurr: c.closingElecCurr ?? null,
+    closingWaterPrev: c.closingWaterPrev ?? null,
+    closingWaterCurr: c.closingWaterCurr ?? null,
+    settlement: c.settlement ?? null
+  })
+
+  // บันทึกใบสรุปการย้ายออกเป็น PDF
+  const handleDownloadSettlementPdf = async (c: any) => {
+    if (!canDownloadPdf) {
+      showToast(t("rooms.toasts.permission_denied"), "error")
+      return
+    }
+    setSettlementPdfLoadingId(c.id)
+    try {
+      const { generateCheckoutSettlementPdf } = await import("@/lib/checkoutSettlementPdf")
+      const blob = await generateCheckoutSettlementPdf(toSettlementDocument(c), {
+        name: financeSettings?.name,
+        address: financeSettings?.tax_address,
+        phone: financeSettings?.tax_phone,
+        taxId: financeSettings?.tax_id
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = url
+      a.download = `ใบสรุปย้ายออก-ห้อง${c.roomNumber}-${String(c.cancellationDate || "").substring(0, 10)}.pdf`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "สร้าง PDF ไม่สำเร็จ", "error")
+    } finally {
+      setSettlementPdfLoadingId(null)
+    }
+  }
+
+  // ส่งใบสรุปการย้ายออกเข้า LINE ของผู้เช่าที่ย้ายออก
+  const handleSendSettlementLine = async (c: any) => {
+    if (!canSendLine) {
+      showToast(t("rooms.toasts.permission_denied"), "error")
+      return
+    }
+    const resendNote = c.lineSentAt
+      ? `\n\nเคยส่งไปแล้วเมื่อ ${new Date(c.lineSentAt).toLocaleString("th-TH")} — ส่งซ้ำ?`
+      : ""
+    if (!confirm(`ส่งใบสรุปการย้ายออกห้อง ${c.roomNumber} ให้ ${c.tenantName || "ผู้เช่า"} ทาง LINE?${resendNote}`)) return
+
+    setSettlementLineSendingId(c.id)
+    try {
+      const { sendCheckoutSettlementLineAction } = await import("@/features/notification/checkout-settlement-line")
+      const res = await sendCheckoutSettlementLineAction(c.id)
+      if (res.success) {
+        const updated = cancelledContracts.map(x => x.id === c.id ? { ...x, lineSentAt: res.sentAt } : x)
+        setCancelledContracts(updated)
+        const wsId = getCookie("horset_current_workspace_id") || ""
+        if (wsId) setCachedData(wsId, "cancelled_contracts", updated)
+        showToast(`ส่งใบสรุปการย้ายออกห้อง ${c.roomNumber} ทาง LINE แล้ว`, "success")
+      } else {
+        showToast(res.error, "error")
+      }
+    } finally {
+      setSettlementLineSendingId(null)
+    }
+  }
 
   // ลบประวัติการยกเลิกสัญญา มาตรา 40(8)
   const handleDeleteCancellation = async (id: string) => {
@@ -2485,11 +2635,11 @@ function RoomsContent() {
                             </p>
                             
                             <div className="mt-3.5 pt-3 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-450 dark:text-slate-500 font-semibold space-y-1.5">
-                              {room.moveOutDate && (
+                              {room.checkoutDate && (
                                 <div className="flex justify-between text-purple-600 dark:text-purple-400">
-                                  <span>{room.moveOutDate > todayInThailand() ? "จะย้ายออก:" : "ย้ายออก:"}</span>
+                                  <span>{room.checkoutDate > todayInThailand() ? "จะย้ายออก:" : "ย้ายออก:"}</span>
                                   <span className="font-extrabold">
-                                    {new Date(room.moveOutDate).toLocaleDateString(locale === "th" ? "th-TH" : "en-US", { day: "numeric", month: "short", year: "numeric" })}
+                                    {new Date(room.checkoutDate).toLocaleDateString(locale === "th" ? "th-TH" : "en-US", { day: "numeric", month: "short", year: "numeric" })}
                                   </span>
                                 </div>
                               )}
@@ -3100,7 +3250,7 @@ function RoomsContent() {
                       <th className="py-3 px-4 text-right">{t("rooms.table_header_deposit")}</th>
                       <th className="py-3 px-4 text-right">{t("rooms.table_header_actual_refund")}</th>
                       <th className="py-3 px-4 text-right">{t("rooms.table_header_forfeited")}</th>
-                      <th className="py-3 px-4 text-center w-28">{t("rooms.table_header_action")}</th>
+                      <th className="py-3 px-4 text-center w-48">{t("rooms.table_header_action")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800/40">
@@ -3127,6 +3277,50 @@ function RoomsContent() {
                         </td>
                         <td className="py-3.5 px-4 text-center">
                           <div className="flex items-center justify-center gap-1.5">
+                            {canDownloadPdf && (
+                              <button
+                                onClick={() => handleDownloadSettlementPdf(c)}
+                                disabled={settlementPdfLoadingId === c.id}
+                                className="p-1.5 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 bg-slate-50 hover:bg-blue-50 dark:bg-slate-900 dark:hover:bg-blue-950/20 border border-slate-200/40 dark:border-slate-800 rounded-lg transition-all cursor-pointer active:scale-90 disabled:opacity-50 disabled:cursor-wait"
+                                title="บันทึกใบสรุปการย้ายออกเป็น PDF"
+                              >
+                                {settlementPdfLoadingId === c.id
+                                  ? <RefreshCw className="w-4 h-4 animate-spin" />
+                                  : <FileText className="w-4 h-4" />}
+                              </button>
+                            )}
+                            {canSendLine && (
+                              <button
+                                onClick={() => handleSendSettlementLine(c)}
+                                disabled={!c.hasLine || settlementLineSendingId === c.id}
+                                className={`p-1.5 bg-slate-50 dark:bg-slate-900 border border-slate-200/40 dark:border-slate-800 rounded-lg transition-all cursor-pointer active:scale-90 disabled:opacity-40 disabled:cursor-not-allowed ${
+                                  c.lineSentAt
+                                    ? "text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-950/20"
+                                    : "text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/20"
+                                }`}
+                                title={!c.hasLine
+                                  ? "ผู้เช่ารายนี้ไม่ได้เชื่อม LINE ไว้"
+                                  : c.lineSentAt
+                                    ? `ส่งทาง LINE แล้วเมื่อ ${new Date(c.lineSentAt).toLocaleString("th-TH")} (กดเพื่อส่งซ้ำ)`
+                                    : "ส่งใบสรุปการย้ายออกทาง LINE"}
+                              >
+                                {settlementLineSendingId === c.id
+                                  ? <RefreshCw className="w-4 h-4 animate-spin" />
+                                  : <MessageCircle className="w-4 h-4" />}
+                              </button>
+                            )}
+                            {isWorkspaceAdmin && (
+                              <button
+                                onClick={() => setRevertTarget({ id: c.id, roomNumber: c.roomNumber, tenantName: c.tenantName || "" })}
+                                disabled={!c.canRevert}
+                                className="p-1.5 text-slate-400 hover:text-amber-600 dark:hover:text-amber-400 bg-slate-50 hover:bg-amber-50 dark:bg-slate-900 dark:hover:bg-amber-950/20 border border-slate-200/40 dark:border-slate-800 rounded-lg transition-all cursor-pointer active:scale-90 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-slate-50 disabled:hover:text-slate-400"
+                                title={c.canRevert
+                                  ? "ยกเลิกการคืนห้อง/ย้ายออก"
+                                  : "ยกเลิกไม่ได้ — รายการนี้ไม่มีเลขมิเตอร์ตอนปิดห้อง"}
+                              >
+                                <RotateCcw className="w-4 h-4" />
+                              </button>
+                            )}
                             <button
                               onClick={() => handleEditCancelledContract(c)}
                               className="p-1.5 text-slate-400 hover:text-purple-600 dark:hover:text-purple-400 bg-slate-50 hover:bg-purple-50 dark:bg-slate-900 dark:hover:bg-purple-950/20 border border-slate-200/40 dark:border-slate-800 rounded-lg transition-all cursor-pointer active:scale-90"
@@ -4768,7 +4962,7 @@ function RoomsContent() {
                     <div className="space-y-4">
                       <div className="flex items-center gap-2">
                         <span className="w-6 h-6 rounded-full bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 flex items-center justify-center text-[10px] font-extrabold border border-blue-100 dark:border-blue-900/30 shadow-sm">2</span>
-                        <h4 className="text-xs font-extrabold text-slate-450 dark:text-slate-400 uppercase tracking-wider">คำนวณสัดส่วนค่าเช่าห้องพักกลางเดือน</h4>
+                        <h4 className="text-xs font-extrabold text-slate-450 dark:text-slate-400 uppercase tracking-wider">คำนวณสัดส่วนค่าเช่าห้องพักจากวันที่แจ้งย้ายออก</h4>
                       </div>
 
                       <div className="p-4 bg-slate-50 dark:bg-slate-900/40 border border-slate-200/40 dark:border-slate-800/40 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -5480,6 +5674,26 @@ function RoomsContent() {
             onSuccess={({ toRoomNumber }) => {
               setTransferModalOpen(false)
               showToast(`ย้ายห้องสำเร็จ! ย้ายไปห้อง ${toRoomNumber} เรียบร้อยแล้ว`, "success")
+              loadData(true)
+            }}
+          />
+        )}
+
+        {/* ========================================================= */}
+        {/* MODAL 8: ยกเลิกการคืนห้อง/ย้ายออก (Admin + รหัสผ่าน) */}
+        {/* ========================================================= */}
+        {revertTarget && (
+          <RevertCheckoutModal
+            contract={revertTarget}
+            onClose={() => setRevertTarget(null)}
+            onSuccess={(plan) => {
+              setRevertTarget(null)
+              showToast(
+                plan.transfer
+                  ? `ยกเลิกการคืนห้อง ${plan.roomNumber} แล้ว และย้าย ${plan.transfer.tenantName} กลับห้อง ${plan.transfer.fromRoomNumber}`
+                  : `ยกเลิกการคืนห้อง ${plan.roomNumber} แล้ว — ห้องกลับเป็นรอคืนเงินประกัน`,
+                "success"
+              )
               loadData(true)
             }}
           />

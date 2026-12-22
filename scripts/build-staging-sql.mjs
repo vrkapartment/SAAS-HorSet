@@ -68,7 +68,6 @@ const ORDER = [
   "database_patch_fix_support_access_rls.sql",
   "database_patch_add_staff_read_tenant_room_transfers.sql",
   "database_patch_tenant_bills_rls_own_only.sql",
-  "database_patch_add_tenant_move_out_date.sql",
 
   // 13) Audit log — ต้องเป็นชุดสุดท้าย เพราะติด trigger กับตารางที่สร้างไว้ข้างบนทั้งหมด
   //     ลำดับขั้น 1 → 2 → 2.5 → 2.6 → 2.7 → 3 ห้ามสลับ (ขั้น 3 REVOKE สิทธิ์ลบ log ถาวร)
@@ -78,6 +77,12 @@ const ORDER = [
   "database_patch_audit_ignore_machine_state.sql",
   "database_patch_audit_cleanup_before_lock.sql",
   "database_patch_audit_logs_lock.sql",
+
+  // 14) ยกเลิกการคืนห้อง — อ่าน audit_logs เพื่อคืนค่ามิเตอร์/ผู้เช่า จึงต้องมาหลังชุด audit
+  "database_patch_add_revert_checkout.sql",
+  "database_patch_add_room_checkout_date.sql",
+  "database_patch_add_cancelled_contract_room_id.sql",
+  "database_patch_add_checkout_settlement.sql",
 ]
 
 // schema.sql = สคีมารุ่นเก่าก่อนรองรับหลาย workspace ไม่ใช้แล้ว (schema_multi_workspace.sql แทน)

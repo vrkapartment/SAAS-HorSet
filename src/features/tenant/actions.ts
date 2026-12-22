@@ -21,9 +21,8 @@ import { billKindRank, hasBillSnapshot, readBillSnapshot, resolveBillPenalty } f
  */
 type BillOrderRow = { billing_cycle: string; bill_kind: string | null }
 import { calculateDepositProration, computeStandardDeposit } from "@/features/room/deposit-calculator"
+import { parseCheckoutSettlement, type CheckoutSettlement } from "@/features/tenant/checkout-settlement"
 import { getFinanceSettings } from "@/features/finance/actions"
-import { getCurrentUserProfileAction } from "@/features/auth/actions"
-import { isMissingMoveOutColumn, isValidDateString, todayInThailand } from "@/features/room/move-out"
 
 const isSupabaseConfigured = 
   process.env.NEXT_PUBLIC_SUPABASE_URL && 
@@ -255,6 +254,8 @@ export async function lazyCleanupPastDueTenants(workspaceId: string) {
       .select("tenant_id, room_number")
       .eq("workspace_id", workspaceId)
       .lte("cancellation_date", todayStr)
+      // ⚠️ ต้องข้ามรายการที่ยกเลิกการคืนห้องแล้ว ไม่งั้นผู้เช่าที่เพิ่งคืนกลับเข้าห้องจะถูกลบออกอีกรอบ
+      .is("reverted_at", null)
 
     if (cancelError) throw cancelError
 
@@ -343,6 +344,8 @@ export async function getOldTenants(workspaceId?: string) {
       .from("tenants_old")
       .select("id, tenant_id, room_number, tenant_name, tenant_phone, line_user_id, lease_start, lease_end, moved_out_at")
       .gte("moved_out_at", cutoffDate)
+      // ผู้เช่าที่ถูกคืนกลับเข้าห้อง (ยกเลิกการคืนห้อง) ไม่ใช่ผู้เช่าเก่าแล้ว
+      .is("reverted_at", null)
     if (workspaceId) {
       query = query.eq("workspace_id", workspaceId)
     }
@@ -476,98 +479,6 @@ export async function updateTenant(
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : "เกิดข้อผิดพลาดในการแก้ไขข้อมูลผู้เช่า"
     return { success: false, error: errorMessage }
-  }
-}
-
-/** ตรวจสิทธิ์ก่อนแจ้ง/ยกเลิกการแจ้งย้ายออก (ขอบเขตหอและอาคารบังคับด้วย RLS อีกชั้น) */
-async function assertCanManageMoveOut(): Promise<void> {
-  const profileRes = await getCurrentUserProfileAction()
-  const role = profileRes.success ? profileRes.data?.role : null
-  if (role !== "admin" && role !== "staff" && role !== "super_admin") {
-    throw new Error("คุณไม่มีสิทธิ์จัดการการแจ้งย้ายออก")
-  }
-  const { assertSubscriptionActive, getCurrentWorkspaceId } = await import("@/features/subscription/actions")
-  const workspaceId = await getCurrentWorkspaceId()
-  if (workspaceId) await assertSubscriptionActive(workspaceId)
-}
-
-/**
- * แจ้งย้ายออก — ห้องเข้าคิว "รอดำเนินการคืนเงินประกัน" ทันที ไม่ว่าวันย้ายออกจะเป็นวันนี้หรือล่วงหน้า
- *
- * ไม่แตะ lease_end เด็ดขาด: ใช้ตัดสินว่าผู้เช่าอยู่ครบสัญญาหรือไม่ตอนคืนเงินประกัน
- */
-export async function notifyMoveOut(tenantId: string, roomId: string, moveOutDate: string) {
-  try {
-    if (!isValidDateString(moveOutDate)) {
-      return { success: false, error: "วันที่ย้ายออกไม่ถูกต้อง" }
-    }
-    await assertCanManageMoveOut()
-    const supabase = await createClient()
-
-    // บันทึกวันก่อนเปลี่ยนสถานะ — ถ้าขั้นนี้ล้ม ห้องยังเป็น "มีผู้เช่า" ตามเดิม
-    const { data: tenantRows, error: tenantError } = await supabase
-      .from("tenants")
-      .update({ move_out_date: moveOutDate, updated_at: new Date().toISOString() })
-      .eq("id", tenantId)
-      .eq("room_id", roomId)
-      .select("id")
-
-    if (isMissingMoveOutColumn(tenantError)) {
-      // ยังไม่ได้รัน patch: ย้ายออกวันนี้/ย้อนหลังทำต่อได้เหมือนเดิม แต่ล่วงหน้าจะไม่มีที่เก็บวัน
-      if (moveOutDate > todayInThailand()) {
-        return { success: false, error: "ยังแจ้งย้ายออกล่วงหน้าไม่ได้ กรุณารัน database_patch_add_tenant_move_out_date.sql ก่อน" }
-      }
-    } else if (tenantError) {
-      throw new Error(tenantError.message)
-    } else if (!tenantRows || tenantRows.length === 0) {
-      return { success: false, error: "ไม่พบผู้เช่าในห้องนี้ หรือคุณไม่มีสิทธิ์แก้ไข" }
-    }
-
-    const { data: roomRows, error: roomError } = await supabase
-      .from("rooms")
-      .update({ status: "Pending_Refund", updated_at: new Date().toISOString() })
-      .eq("id", roomId)
-      .select("id")
-    if (roomError) throw new Error(roomError.message)
-    if (!roomRows || roomRows.length === 0) {
-      return { success: false, error: "ไม่พบห้องพักนี้ หรือคุณไม่มีสิทธิ์แก้ไข" }
-    }
-
-    return { success: true }
-  } catch (error) {
-    return { success: false, error: error instanceof Error ? error.message : "เกิดข้อผิดพลาดในการแจ้งย้ายออก" }
-  }
-}
-
-/** ยกเลิกการแจ้งย้ายออก — ห้องกลับเป็น "มีผู้เช่า" และล้างวันย้ายออกที่แจ้งไว้ */
-export async function cancelMoveOutNotice(tenantId: string, roomId: string) {
-  try {
-    await assertCanManageMoveOut()
-    const supabase = await createClient()
-
-    const { data: roomRows, error: roomError } = await supabase
-      .from("rooms")
-      .update({ status: "occupied", updated_at: new Date().toISOString() })
-      .eq("id", roomId)
-      .eq("status", "Pending_Refund")
-      .select("id")
-    if (roomError) throw new Error(roomError.message)
-    if (!roomRows || roomRows.length === 0) {
-      return { success: false, error: "ห้องนี้ไม่ได้อยู่ในสถานะแจ้งย้ายออก หรือคุณไม่มีสิทธิ์แก้ไข" }
-    }
-
-    // วันที่ค้างอยู่ไม่มีผลเมื่อห้องไม่ใช่ Pending_Refund จึงไม่ทำให้การยกเลิกล้ม
-    const { error: tenantError } = await supabase
-      .from("tenants")
-      .update({ move_out_date: null, updated_at: new Date().toISOString() })
-      .eq("id", tenantId)
-    if (tenantError && !isMissingMoveOutColumn(tenantError)) {
-      console.warn("[cancelMoveOutNotice] ล้างวันย้ายออกไม่สำเร็จ:", tenantError.message)
-    }
-
-    return { success: true }
-  } catch (error) {
-    return { success: false, error: error instanceof Error ? error.message : "เกิดข้อผิดพลาดในการยกเลิกการแจ้งย้ายออก" }
   }
 }
 
@@ -980,6 +891,8 @@ export async function getCancelledContracts(workspaceId: string) {
       .from("cancelled_contracts")
       .select("*")
       .eq("workspace_id", workspaceId)
+      // รายการที่ยกเลิกการคืนห้องแล้วไม่มีผล — ไม่แสดงในประวัติและไม่นับใน ภ.ง.ด.
+      .is("reverted_at", null)
       .order("created_at", { ascending: false })
 
     if (error) {
@@ -989,6 +902,25 @@ export async function getCancelledContracts(workspaceId: string) {
       }
       throw error
     }
+
+    // ผู้เช่าที่ย้ายออกยังเชื่อม LINE อยู่หรือไม่ (ปุ่มส่งใบสรุปทาง LINE) — ส่งแค่ true/false ไม่ส่ง LINE id ไป client
+    const tenantIds = data.map((item: any) => item.tenant_id).filter(Boolean)
+    const lineLinkedTenantIds = new Set<string>()
+    if (tenantIds.length > 0) {
+      const { data: oldRows, error: oldError } = await supabase
+        .from("tenants_old")
+        .select("tenant_id, line_user_id")
+        .eq("workspace_id", workspaceId)
+        .in("tenant_id", tenantIds)
+      if (oldError) {
+        console.warn("[getCancelledContracts] อ่าน tenants_old ไม่ได้ (ปุ่มส่ง LINE จะกดไม่ได้):", oldError.message)
+      }
+      for (const row of oldRows ?? []) {
+        if (row.line_user_id) lineLinkedTenantIds.add(String(row.tenant_id))
+      }
+    }
+
+    const numOrNull = (value: unknown) => value === null || value === undefined ? null : Number(value)
 
     const formatted = data.map((item: any) => ({
       id: item.id,
@@ -1002,13 +934,83 @@ export async function getCancelledContracts(workspaceId: string) {
       forfeitedAmount: Number(item.forfeited_amount || 0),
       deductedRent405: Number(item.deducted_rent_405 || 0),
       deductedUtilities408: Number(item.deducted_utilities_408 || 0),
-      deductedServices408: Number(item.deducted_services_408 || 0)
+      deductedServices408: Number(item.deducted_services_408 || 0),
+      // ยกเลิกการคืนห้องได้เฉพาะรายการที่เก็บเลขมิเตอร์ปิดห้องไว้ (ไม่งั้นย้อนมิเตอร์ไม่ได้)
+      canRevert: !!item.tenant_id
+        && item.closing_elec_curr !== null && item.closing_elec_curr !== undefined
+        && item.closing_water_curr !== null && item.closing_water_curr !== undefined,
+      // ใบสรุปการย้ายออก (PDF / LINE)
+      closingElecPrev: numOrNull(item.closing_elec_prev),
+      closingElecCurr: numOrNull(item.closing_elec_curr),
+      closingWaterPrev: numOrNull(item.closing_water_prev),
+      closingWaterCurr: numOrNull(item.closing_water_curr),
+      settlement: parseCheckoutSettlement(item.settlement),
+      lineSentAt: typeof item.line_sent_at === "string" ? item.line_sent_at : null,
+      hasLine: !!item.tenant_id && lineLinkedTenantIds.has(String(item.tenant_id))
     }))
 
     return { success: true, data: formatted }
   } catch (error: any) {
     const errorMessage = error?.message || "เกิดข้อผิดพลาดในการดึงประวัติการยกเลิกสัญญา"
     return { success: false, error: errorMessage }
+  }
+}
+
+/** เลขมิเตอร์ช่วงที่ผู้เช่าย้ายออกใช้ในรอบที่ย้ายออก (หักจากเงินประกันแล้ว) */
+export type CheckoutClosing = {
+  roomId: string
+  tenantName: string
+  cancellationDate: string
+  elecPrev: number
+  elecCurr: number
+  waterPrev: number
+  waterCurr: number
+}
+
+/**
+ * เลขมิเตอร์ปิดห้องของทุกห้องที่ย้ายออกในรอบบิลนี้ — ให้หน้าจดมิเตอร์แสดงช่วงของผู้เช่าที่ย้ายออก
+ *
+ * ทำไมต้องดึงจากที่นี่: ตอนคืนเงินประกัน แถว meter_records ของรอบนั้นถูกตั้งให้เริ่มนับใหม่ที่เลขปิด
+ * (กันผู้เช่าใหม่ถูกคิดหน่วยซ้ำ) ช่วงที่ผู้เช่าเดิมใช้จึงเหลืออยู่ใน cancelled_contracts.closing_* ที่เดียว
+ *
+ * แสดงอย่างเดียว — ห้ามนำไปออกบิล เพราะยอดนี้หักจากเงินประกันไปแล้ว
+ */
+export async function getCheckoutClosingsForCycle(workspaceId: string, billingCycle: string) {
+  if (!isSupabaseConfigured) {
+    return { success: false, data: [] as CheckoutClosing[] }
+  }
+
+  try {
+    const supabase = await createClient()
+    const { data, error } = await supabase
+      .from("cancelled_contracts")
+      .select("room_id, tenant_name, cancellation_date, closing_elec_prev, closing_elec_curr, closing_water_prev, closing_water_curr")
+      .eq("workspace_id", workspaceId)
+      .like("cancellation_date", `${billingCycle}%`)
+      .is("reverted_at", null)
+      .not("room_id", "is", null)
+      .not("closing_elec_curr", "is", null)
+
+    if (error) {
+      // ยังไม่ได้รัน patch / RLS ไม่ให้อ่าน → ไม่แสดงแถวย้ายออก หน้าจดมิเตอร์ทำงานต่อได้ปกติ
+      console.warn("[getCheckoutClosingsForCycle] อ่าน cancelled_contracts ไม่ได้:", error.message)
+      return { success: false, data: [] as CheckoutClosing[] }
+    }
+
+    const closings: CheckoutClosing[] = (data ?? []).map(row => ({
+      roomId: String(row.room_id),
+      tenantName: row.tenant_name || "",
+      cancellationDate: row.cancellation_date || "",
+      elecPrev: Number(row.closing_elec_prev ?? 0),
+      elecCurr: Number(row.closing_elec_curr ?? 0),
+      waterPrev: Number(row.closing_water_prev ?? 0),
+      waterCurr: Number(row.closing_water_curr ?? 0)
+    }))
+
+    return { success: true, data: closings }
+  } catch (error) {
+    console.warn("[getCheckoutClosingsForCycle]", error instanceof Error ? error.message : error)
+    return { success: false, data: [] as CheckoutClosing[] }
   }
 }
 
@@ -1049,6 +1051,12 @@ export async function saveCancelledContract(workspaceId: string, contract: {
   closingElecCurr?: number
   closingWaterPrev?: number
   closingWaterCurr?: number
+
+  /** rooms.id ของห้องที่ย้ายออก — หน้าจดมิเตอร์ใช้แสดงเลขปิดห้องในรอบที่ย้ายออก */
+  roomId?: string
+
+  /** รายละเอียดใบสรุปการย้ายออก (ดู checkout-settlement.ts) — ส่งทั้งตอนคืนเงินประกันและตอนแก้ประวัติย้อนหลัง */
+  settlement?: CheckoutSettlement
 }) {
   if (!isSupabaseConfigured) {
     return { success: false, fallback: true }
@@ -1171,6 +1179,14 @@ export async function saveCancelledContract(workspaceId: string, contract: {
       insertData.closing_elec_curr = contract.closingElecCurr
       insertData.closing_water_prev = contract.closingWaterPrev ?? null
       insertData.closing_water_curr = contract.closingWaterCurr ?? null
+    }
+
+    // ห้องที่ย้ายออก — ใส่เฉพาะเมื่อส่งมา (การแก้ประวัติย้อนหลังไม่ส่ง ไม่ให้ทับเป็น null)
+    if (contract.roomId) {
+      insertData.room_id = contract.roomId
+    }
+    if (contract.settlement) {
+      insertData.settlement = contract.settlement
     }
 
     if (contract.id) {

@@ -1,7 +1,6 @@
 "use server"
 
 import { createClient } from "@/lib/supabase/server"
-import { fetchMoveOutRows } from "@/features/room/move-out"
 import type { SupabaseClient } from "@supabase/supabase-js"
 import { applyTransferHistory, type RoomTenantEntry, type TenantTransferRow } from "@/features/tenant/occupancy"
 
@@ -185,17 +184,13 @@ export async function getRooms(workspaceId?: string) {
         .from("tenant_room_transfers")
         .select("id, tenant_id, from_room_id, to_room_id, transfer_date")
         .eq("workspace_id", workspaceId)
+        .is("reverted_at", null)
       if (transferError) {
         console.warn("[getRooms] อ่าน tenant_room_transfers ไม่ได้ (ใช้ lease_start อย่างเดียว):", transferError.message)
       } else {
         transfers = transferRows ?? []
       }
     }
-
-    // วันย้ายออกที่แจ้งไว้ (มีผลเฉพาะห้องที่สถานะ Pending_Refund)
-    const moveOutByTenant = new Map(
-      (workspaceId ? await fetchMoveOutRows(supabase, workspaceId) : []).map(row => [row.id, row.move_out_date])
-    )
 
     type TenantRow = {
       id: string
@@ -225,6 +220,8 @@ export async function getRooms(workspaceId?: string) {
         roomNumber: room.room_number,
         floor: room.floor || "",
         status: room.status,
+        // วันย้ายออกที่แจ้งไว้ (มีค่าเฉพาะห้องที่รอคืนเงินประกัน)
+        checkoutDate: typeof room.checkout_date === "string" ? room.checkout_date : null,
         baseRent: room.room_types ? Number(room.room_types.default_rent) : Number(room.base_rent),
         tenantId: tenant ? tenant.id : null,
         tenantName: tenant ? tenant.tenant_name : null,
@@ -232,7 +229,6 @@ export async function getRooms(workspaceId?: string) {
         lineUserId: tenant ? tenant.line_user_id : null,
         leaseStart: tenant ? tenant.lease_start : null,
         leaseEnd: tenant ? tenant.lease_end : null,
-        moveOutDate: tenant && room.status === "Pending_Refund" ? moveOutByTenant.get(tenant.id) ?? null : null,
         depositPaid: tenant && tenant.deposit_paid !== null && tenant.deposit_paid !== undefined ? Number(tenant.deposit_paid) : null,
         buildingId: room.building_id || null,
         // รหัส/ชื่ออาคาร ใช้กำกับเลขห้องที่ซ้ำกันข้ามอาคาร และประกอบเลขใบกำกับฝั่ง client
@@ -687,7 +683,16 @@ export async function createRoomsBatch(rooms: {
   }
 }
 
-export async function updateRoomStatus(id: string, status: "occupied" | "available" | "Pending_Refund") {
+/**
+ * @param checkoutDate วันย้ายออกที่แจ้ง (YYYY-MM-DD) — ส่งมาเฉพาะตอนแจ้งย้ายออก (Pending_Refund)
+ *   หน้าจดมิเตอร์/ดูบิลใช้ค่านี้ขึ้นแถบ "แจ้งย้ายออก" เฉพาะรอบนั้นเป็นต้นไป
+ *   สถานะอื่นไม่ต้องส่ง — trigger ในฐานข้อมูลล้างค่าให้เอง (database_patch_add_room_checkout_date.sql)
+ */
+export async function updateRoomStatus(
+  id: string,
+  status: "occupied" | "available" | "Pending_Refund",
+  checkoutDate?: string
+) {
   try {
     const { assertSubscriptionActive, getCurrentWorkspaceId } = await import("@/features/subscription/actions")
     const workspaceId = await getCurrentWorkspaceId()
@@ -698,7 +703,11 @@ export async function updateRoomStatus(id: string, status: "occupied" | "availab
     const supabase = await createClient()
     const { data, error } = await supabase
       .from("rooms")
-      .update({ status, updated_at: new Date().toISOString() })
+      .update({
+        status,
+        ...(status === "Pending_Refund" && checkoutDate ? { checkout_date: checkoutDate } : {}),
+        updated_at: new Date().toISOString()
+      })
       .eq("id", id)
       .select()
 
