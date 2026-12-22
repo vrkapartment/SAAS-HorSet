@@ -31,6 +31,7 @@ import { buildInvoiceId, type BillSnapshot } from "@/features/billing/utils"
 import { asRoomId, findDuplicateRoomNumbers, formatRoomLabel, type RoomId } from "@/features/room/utils"
 import { getRooms } from "@/features/room/actions"
 import { findActiveTenantInCycle, resolveTenantNameForCycle } from "@/features/tenant/occupancy"
+import { isRegularBillingBlocked } from "@/features/room/move-out"
 import { meterUnitsUsed } from "@/features/meter/utils"
 import { getBuildings } from "@/features/building/actions"
 import { getMeterRecords, saveMeterRecord, getMeterReplacements } from "@/features/meter/actions"
@@ -613,7 +614,8 @@ function ManageBillsContent() {
         
         const isOccupiedInCycle = resolvedTenantName !== null
 
-        const hasNotifiedCheckout = r.status === "Pending_Refund"
+        // บิลที่ออกไปก่อนแจ้งย้ายออกต้องยังเห็นและจัดการได้ (รับชำระ/ยกเลิก) จึงซ่อนเฉพาะห้องที่ยังไม่มีบิล
+        const hasNotifiedCheckout = !roomBill && isRegularBillingBlocked(r.status, r.moveOutDate, cycle)
 
         const fallbacks = getFallbackPrevReadings(roomId, cycle)
         const hasPrevMeterElec = !!(prevMeter && prevMeter.elecCurr !== "" && prevMeter.elecCurr !== null && prevMeter.elecCurr !== undefined)

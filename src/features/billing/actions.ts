@@ -2,6 +2,7 @@
 
 import { createClient } from "@/lib/supabase/server"
 import { getCurrentUserProfileAction } from "@/features/auth/actions"
+import { fetchMoveOutRows, isRegularBillingBlocked } from "@/features/room/move-out"
 import { createServiceRoleClient, resolvePortalTenant, tenantCanSeeBill, type PortalTenantRow } from "@/features/tenant/portal-access"
 import { createClient as createSupabaseClient } from "@supabase/supabase-js"
 import { calculateLateDays, buildInvoiceId, hasBillSnapshot, readBillSnapshot } from "./utils"
@@ -397,6 +398,15 @@ export async function createBill(
       .eq("billing_cycle", billingCycle)
       .eq("bill_kind", "regular")
       .maybeSingle()
+
+    // ห้องที่แจ้งย้ายออก: เดือนที่ย้ายออกหักจากเงินประกัน ห้ามออกบิลใบใหม่ซ้ำ
+    // (บิลที่ออกไปก่อนแจ้งยังแก้/รับชำระได้ตามปกติ)
+    if (!existing && roomData.status === "Pending_Refund") {
+      const moveOut = (await fetchMoveOutRows(supabase, workspaceId)).find(row => row.room_id === room.roomId)
+      if (isRegularBillingBlocked(roomData.status, moveOut?.move_out_date, billingCycle)) {
+        return { success: false, error: `ห้อง ${roomNumber} แจ้งย้ายออกแล้ว ค่าเช่าและค่าน้ำ-ไฟของรอบนี้หักจากเงินประกันที่เมนูจัดการห้อง` }
+      }
+    }
 
     let result
     if (existing) {
@@ -1257,6 +1267,11 @@ export async function saveAllBillsForCycle(billingCycle: string, items: BulkBill
     const billRows: any[] = []
     const skippedRooms: string[] = []
 
+    // เช็คซ้ำฝั่ง server — หน้าจอที่เปิดค้างไว้ก่อนมีการแจ้งย้ายออกจะยังส่งห้องนั้นมาออกบิล
+    const moveOutByRoom = new Map(
+      (await fetchMoveOutRows(supabase, workspaceId)).map(row => [row.room_id, row.move_out_date])
+    )
+
     for (const item of items) {
       if (item.hasNotifiedCheckout) { skippedRooms.push(item.roomNumber); continue }
 
@@ -1267,6 +1282,10 @@ export async function saveAllBillsForCycle(billingCycle: string, items: BulkBill
       // ห้องที่หาไม่เจอใน workspace นี้ ห้ามเขียนอะไรลงไปเลย — แถวที่ room_id เป็น null
       // จะไม่ถูก unique constraint คุ้มกัน แล้วการกดบันทึกซ้ำจะสร้างแถวซ้ำเพิ่มทุกครั้ง
       if (!roomData) { skippedRooms.push(item.roomNumber); continue }
+      if (isRegularBillingBlocked(roomData.status, moveOutByRoom.get(item.roomId), billingCycle)) {
+        skippedRooms.push(item.roomNumber)
+        continue
+      }
 
       meterRows.push({
         workspace_id: workspaceId,

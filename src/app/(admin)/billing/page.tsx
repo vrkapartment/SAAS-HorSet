@@ -32,6 +32,7 @@ import { createBill, updateBillStatus, getBillingPageData, saveAllBillsForCycle,
 import { buildInvoiceId, type BillSnapshot } from "@/features/billing/utils"
 import { getRooms } from "@/features/room/actions"
 import { findActiveTenantInCycle, resolveTenantNameForCycle } from "@/features/tenant/occupancy"
+import { isRegularBillingBlocked } from "@/features/room/move-out"
 import { meterUnitsUsed } from "@/features/meter/utils"
 import { saveMeterRecord } from "@/features/meter/actions"
 import { getCurrentUserProfileAction } from "@/features/auth/actions"
@@ -608,7 +609,7 @@ function UnifiedBillingContent() {
 
         const isOccupiedInCycle = resolvedTenantName !== null
 
-        const hasNotifiedCheckout = r.status === "Pending_Refund"
+        const hasNotifiedCheckout = isRegularBillingBlocked(r.status, r.moveOutDate, cycle)
 
         // กำหนดเลขมิเตอร์ครั้งก่อนหน้าแบบไดนามิกและยืดหยุ่นสูง ปรับเปลี่ยนอัตโนมัติเมื่อเลือกเดือนย้อนหลัง
         const fallbacks = getFallbackPrevReadings(roomId, cycle)

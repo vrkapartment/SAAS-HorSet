@@ -14,7 +14,7 @@
 -- วิธีใช้: คัดลอกทั้งไฟล์ไปวางใน Supabase SQL Editor แล้วกด Run ครั้งเดียว
 --         ถ้าเจอ error ให้ดูว่า error อยู่ในส่วนของไฟล์ไหน (มีหัวข้อคั่นไว้ทุกไฟล์)
 --
--- รวม 35 ไฟล์:
+-- รวม 36 ไฟล์:
 --   1. schema_multi_workspace.sql  (สคีมาหลัก)
 --   2. database_patch_fix_handle_new_user_workspace_fallback.sql
 --   3. database_patch_add_vat_pp30.sql
@@ -44,17 +44,18 @@
 --   27. database_patch_fix_support_access_rls.sql
 --   28. database_patch_add_staff_read_tenant_room_transfers.sql
 --   29. database_patch_tenant_bills_rls_own_only.sql
---   30. database_patch_add_audit_logs.sql
---   31. database_patch_audit_logs_all_tables.sql
---   32. database_patch_audit_actor_from_server.sql
---   33. database_patch_audit_ignore_machine_state.sql
---   34. database_patch_audit_cleanup_before_lock.sql
---   35. database_patch_audit_logs_lock.sql
+--   30. database_patch_add_tenant_move_out_date.sql
+--   31. database_patch_add_audit_logs.sql
+--   32. database_patch_audit_logs_all_tables.sql
+--   33. database_patch_audit_actor_from_server.sql
+--   34. database_patch_audit_ignore_machine_state.sql
+--   35. database_patch_audit_cleanup_before_lock.sql
+--   36. database_patch_audit_logs_lock.sql
 ------------------------------------------------------------------------------
 
 
 ------------------------------------------------------------------------------
--- [1/35]  schema_multi_workspace.sql
+-- [1/36]  schema_multi_workspace.sql
 ------------------------------------------------------------------------------
 
 -- =========================================================================
@@ -1509,7 +1510,7 @@ using (public.get_current_user_role() = 'super_admin');
 
 
 ------------------------------------------------------------------------------
--- [2/35]  database_patch_fix_handle_new_user_workspace_fallback.sql
+-- [2/36]  database_patch_fix_handle_new_user_workspace_fallback.sql
 ------------------------------------------------------------------------------
 
 -- Patch: fix_handle_new_user_workspace_fallback
@@ -1549,7 +1550,7 @@ $$ language plpgsql security definer;
 
 
 ------------------------------------------------------------------------------
--- [3/35]  database_patch_add_vat_pp30.sql
+-- [3/36]  database_patch_add_vat_pp30.sql
 ------------------------------------------------------------------------------
 
 -- ============================================================================
@@ -1896,7 +1897,7 @@ using (public.get_current_user_role() in ('admin', 'staff', 'super_admin'));
 
 
 ------------------------------------------------------------------------------
--- [4/35]  database_patch_add_pp30_output_vat_manual.sql
+-- [4/36]  database_patch_add_pp30_output_vat_manual.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_pp30_output_vat_manual
@@ -1916,7 +1917,7 @@ alter table public.pp30_filings
 
 
 ------------------------------------------------------------------------------
--- [5/35]  database_patch_add_building_utility_billing.sql
+-- [5/36]  database_patch_add_building_utility_billing.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_building_utility_billing
@@ -2074,7 +2075,7 @@ where b.building_id is null
 
 
 ------------------------------------------------------------------------------
--- [6/35]  database_patch_add_staff_building_access.sql
+-- [6/36]  database_patch_add_staff_building_access.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_staff_building_access
@@ -2385,7 +2386,7 @@ using (
 
 
 ------------------------------------------------------------------------------
--- [7/35]  database_patch_add_tenant_room_transfers.sql
+-- [7/36]  database_patch_add_tenant_room_transfers.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_tenant_room_transfers
@@ -2504,7 +2505,7 @@ where t.room_id = r.id
 
 
 ------------------------------------------------------------------------------
--- [8/35]  database_patch_add_meter_entry_mode.sql
+-- [8/36]  database_patch_add_meter_entry_mode.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_meter_entry_mode
@@ -2566,7 +2567,7 @@ comment on column public.workspaces.meter_entry_floor is 'ขอบเขตช�
 
 
 ------------------------------------------------------------------------------
--- [9/35]  database_patch_add_room_id_to_meters_bills.sql
+-- [9/36]  database_patch_add_room_id_to_meters_bills.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_room_id_to_meters_bills
@@ -2651,7 +2652,7 @@ comment on column public.bills.room_id is 'ตัวระบุห้องท�
 
 
 ------------------------------------------------------------------------------
--- [10/35]  database_patch_fix_tenant_rls_scope.sql
+-- [10/36]  database_patch_fix_tenant_rls_scope.sql
 ------------------------------------------------------------------------------
 
 -- Patch: fix_tenant_rls_scope
@@ -2768,7 +2769,7 @@ using (
 
 
 ------------------------------------------------------------------------------
--- [11/35]  database_patch_room_id_identity_1_additive.sql
+-- [11/36]  database_patch_room_id_identity_1_additive.sql
 ------------------------------------------------------------------------------
 
 -- Patch: room_id_identity — ส่วนที่ 1 จาก 2 "เพิ่มของใหม่เท่านั้น"
@@ -2950,7 +2951,7 @@ end $$;
 
 
 ------------------------------------------------------------------------------
--- [12/35]  database_patch_room_id_identity_2_switch.sql
+-- [12/36]  database_patch_room_id_identity_2_switch.sql
 ------------------------------------------------------------------------------
 
 -- Patch: room_id_identity — ส่วนที่ 2 จาก 2 "สวิตช์เปิดใช้จริง"
@@ -3106,7 +3107,7 @@ end $$;
 
 
 ------------------------------------------------------------------------------
--- [13/35]  database_patch_room_id_identity_3_close_null_building_gap.sql
+-- [13/36]  database_patch_room_id_identity_3_close_null_building_gap.sql
 ------------------------------------------------------------------------------
 
 -- Patch: room_id_identity — ส่วนที่ 3 "ปิดช่องห้องที่ไม่มีอาคาร"
@@ -3180,7 +3181,7 @@ comment on index public.rooms_workspace_room_number_no_building_key is
 
 
 ------------------------------------------------------------------------------
--- [14/35]  database_patch_add_bill_snapshot.sql
+-- [14/36]  database_patch_add_bill_snapshot.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_bill_snapshot
@@ -3337,7 +3338,7 @@ comment on column public.bills.water_min_unit is 'snapshot: จำนวนห�
 
 
 ------------------------------------------------------------------------------
--- [15/35]  database_patch_add_saas_payments_manual_review.sql
+-- [15/36]  database_patch_add_saas_payments_manual_review.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_saas_payments_manual_review
@@ -3362,7 +3363,7 @@ alter table public.saas_payments
 
 
 ------------------------------------------------------------------------------
--- [16/35]  database_patch_add_saas_payments_archived_drive_url.sql
+-- [16/36]  database_patch_add_saas_payments_archived_drive_url.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_saas_payments_archived_drive_url
@@ -3380,7 +3381,7 @@ alter table public.saas_payments
 
 
 ------------------------------------------------------------------------------
--- [17/35]  database_patch_add_super_admin_line_settings.sql
+-- [17/36]  database_patch_add_super_admin_line_settings.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_super_admin_line_settings
@@ -3416,7 +3417,7 @@ create policy "Super Admins can manage super admin line settings"
 
 
 ------------------------------------------------------------------------------
--- [18/35]  database_patch_add_super_admin_line_connection.sql
+-- [18/36]  database_patch_add_super_admin_line_connection.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_super_admin_line_connection
@@ -3459,7 +3460,7 @@ create policy "Super Admins can manage their own connection codes"
 
 
 ------------------------------------------------------------------------------
--- [19/35]  database_patch_add_super_admin_line_quota_behavior.sql
+-- [19/36]  database_patch_add_super_admin_line_quota_behavior.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_super_admin_line_quota_behavior
@@ -3482,7 +3483,7 @@ alter table public.super_admin_line_settings
 
 
 ------------------------------------------------------------------------------
--- [20/35]  database_patch_add_workspace_google_drive_settings.sql
+-- [20/36]  database_patch_add_workspace_google_drive_settings.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_workspace_google_drive_settings
@@ -3521,7 +3522,7 @@ create policy "Users can manage their own workspace google drive settings"
 
 
 ------------------------------------------------------------------------------
--- [21/35]  database_patch_move_segments.sql
+-- [21/36]  database_patch_move_segments.sql
 ------------------------------------------------------------------------------
 
 -- Patch: move_segments
@@ -3683,7 +3684,7 @@ notify pgrst, 'reload schema';
 
 
 ------------------------------------------------------------------------------
--- [22/35]  database_patch_add_meter_records_updated_at.sql
+-- [22/36]  database_patch_add_meter_records_updated_at.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_meter_records_updated_at
@@ -3758,7 +3759,7 @@ create trigger set_meter_records_updated_at
 
 
 ------------------------------------------------------------------------------
--- [23/35]  database_patch_add_line_richmenu.sql
+-- [23/36]  database_patch_add_line_richmenu.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_line_richmenu
@@ -3819,7 +3820,7 @@ comment on column public.workspace_line_settings.richmenu_enabled is
 
 
 ------------------------------------------------------------------------------
--- [24/35]  database_patch_add_line_admin_richmenu.sql
+-- [24/36]  database_patch_add_line_admin_richmenu.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_line_admin_richmenu
@@ -3898,7 +3899,7 @@ comment on column public.workspace_line_settings.richmenu_admin_linked_uids is
 
 
 ------------------------------------------------------------------------------
--- [25/35]  database_patch_add_line_slip_upload.sql
+-- [25/36]  database_patch_add_line_slip_upload.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_line_slip_upload
@@ -3951,7 +3952,7 @@ comment on column public.tenants.slip_target_bill_id is
 
 
 ------------------------------------------------------------------------------
--- [26/35]  database_patch_add_paid_notify.sql
+-- [26/36]  database_patch_add_paid_notify.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_paid_notify
@@ -3985,7 +3986,7 @@ comment on column public.workspace_line_settings.paid_notify_template is
 
 
 ------------------------------------------------------------------------------
--- [27/35]  database_patch_fix_support_access_rls.sql
+-- [27/36]  database_patch_fix_support_access_rls.sql
 ------------------------------------------------------------------------------
 
 -- Patch: fix_support_access_rls
@@ -4267,7 +4268,7 @@ order by tablename, cmd, policyname;
 
 
 ------------------------------------------------------------------------------
--- [28/35]  database_patch_add_staff_read_tenant_room_transfers.sql
+-- [28/36]  database_patch_add_staff_read_tenant_room_transfers.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_staff_read_tenant_room_transfers
@@ -4312,7 +4313,7 @@ using (
 
 
 ------------------------------------------------------------------------------
--- [29/35]  database_patch_tenant_bills_rls_own_only.sql
+-- [29/36]  database_patch_tenant_bills_rls_own_only.sql
 ------------------------------------------------------------------------------
 
 -- Patch: tenant_bills_rls_own_only
@@ -4373,7 +4374,44 @@ using (
 
 
 ------------------------------------------------------------------------------
--- [30/35]  database_patch_add_audit_logs.sql
+-- [30/36]  database_patch_add_tenant_move_out_date.sql
+------------------------------------------------------------------------------
+
+-- Patch: add_tenant_move_out_date
+-- วันที่: 2026-12-22
+--
+-- =========================================================================
+-- ทำไมต้องมี patch นี้
+-- =========================================================================
+-- เดิมการแจ้งย้ายออกล่วงหน้าไม่มีที่เก็บ "วันย้ายออก" จึงเขียนทับ tenants.lease_end แทน ผลคือ
+--   1. ห้องไม่เข้าคิวรอคืนเงินประกัน และยังออกบิลเต็มเดือนได้
+--   2. วันสิ้นสุดสัญญาจริงหาย ระบบจึงมองว่าผู้เช่าที่ออกก่อนกำหนด "อยู่ครบสัญญา"
+--      แล้วคืนเงินประกันแทนที่จะริบ
+--
+-- RLS: ไม่ต้องเพิ่ม policy — เป็นคอลัมน์ใหม่ในตาราง tenants ซึ่งมี policy ครบอยู่แล้ว
+--      (admin/staff แก้ได้เฉพาะหอ/อาคารของตัวเอง ผู้เช่าอ่านได้เฉพาะแถวของตัวเอง)
+--
+-- ⚠️ เพิ่มคอลัมน์อย่างเดียว ไม่แตะข้อมูลเดิม ปลอดภัยที่จะรันซ้ำได้ (if not exists)
+--
+-- วิธีใช้: คัดลอกทั้งไฟล์ไปรันใน Supabase SQL Editor
+-- https://supabase.com/dashboard/project/qumimpfrebffooagpqgt/sql/new
+
+alter table public.tenants
+  add column if not exists move_out_date date;
+
+comment on column public.tenants.move_out_date is
+  'วันที่ย้ายออกตามที่แจ้งไว้ (null = ไม่ได้แจ้ง) — แยกจาก lease_end ที่เป็นวันสิ้นสุดสัญญาจริง';
+
+-- ให้ API (PostgREST) เห็นคอลัมน์ใหม่ทันที
+notify pgrst, 'reload schema';
+
+-- ตรวจผลหลังรัน:
+--   select column_name, data_type from information_schema.columns
+--   where table_schema = 'public' and table_name = 'tenants' and column_name = 'move_out_date';
+
+
+------------------------------------------------------------------------------
+-- [31/36]  database_patch_add_audit_logs.sql
 ------------------------------------------------------------------------------
 
 -- Patch: add_audit_logs (ขั้นที่ 1 จาก 2)
@@ -4665,7 +4703,7 @@ from pg_policies where schemaname = 'public' and tablename = 'audit_logs';
 
 
 ------------------------------------------------------------------------------
--- [31/35]  database_patch_audit_logs_all_tables.sql
+-- [32/36]  database_patch_audit_logs_all_tables.sql
 ------------------------------------------------------------------------------
 
 -- Patch: audit_logs_all_tables (ขั้นที่ 2 จาก 3)
@@ -4778,7 +4816,7 @@ order by c.relname;
 
 
 ------------------------------------------------------------------------------
--- [32/35]  database_patch_audit_actor_from_server.sql
+-- [33/36]  database_patch_audit_actor_from_server.sql
 ------------------------------------------------------------------------------
 
 -- Patch: audit_actor_from_server (ขั้นที่ 2.5 — ทำก่อนขั้นที่ 3 ที่ล็อกถาวร)
@@ -5043,7 +5081,7 @@ where n.nspname = 'public'
 
 
 ------------------------------------------------------------------------------
--- [33/35]  database_patch_audit_ignore_machine_state.sql
+-- [34/36]  database_patch_audit_ignore_machine_state.sql
 ------------------------------------------------------------------------------
 
 -- Patch: audit_ignore_machine_state (ขั้นที่ 2.6 — ทำก่อนขั้นที่ 3 ที่ล็อกถาวร)
@@ -5374,7 +5412,7 @@ where n.nspname = 'public' and t.tgname like 'audit_%'
 
 
 ------------------------------------------------------------------------------
--- [34/35]  database_patch_audit_cleanup_before_lock.sql
+-- [35/36]  database_patch_audit_cleanup_before_lock.sql
 ------------------------------------------------------------------------------
 
 -- Patch: audit_cleanup_before_lock (ขั้นที่ 2.7 — ขั้นสุดท้ายก่อนล็อกถาวร)
@@ -5556,7 +5594,7 @@ order by 1;
 
 
 ------------------------------------------------------------------------------
--- [35/35]  database_patch_audit_logs_lock.sql
+-- [36/36]  database_patch_audit_logs_lock.sql
 ------------------------------------------------------------------------------
 
 -- Patch: audit_logs_lock (ขั้นที่ 3 จาก 3 — ขั้นสุดท้าย)

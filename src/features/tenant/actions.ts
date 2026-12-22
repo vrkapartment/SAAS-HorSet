@@ -22,6 +22,8 @@ import { billKindRank, hasBillSnapshot, readBillSnapshot, resolveBillPenalty } f
 type BillOrderRow = { billing_cycle: string; bill_kind: string | null }
 import { calculateDepositProration, computeStandardDeposit } from "@/features/room/deposit-calculator"
 import { getFinanceSettings } from "@/features/finance/actions"
+import { getCurrentUserProfileAction } from "@/features/auth/actions"
+import { isMissingMoveOutColumn, isValidDateString, todayInThailand } from "@/features/room/move-out"
 
 const isSupabaseConfigured = 
   process.env.NEXT_PUBLIC_SUPABASE_URL && 
@@ -474,6 +476,98 @@ export async function updateTenant(
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : "เกิดข้อผิดพลาดในการแก้ไขข้อมูลผู้เช่า"
     return { success: false, error: errorMessage }
+  }
+}
+
+/** ตรวจสิทธิ์ก่อนแจ้ง/ยกเลิกการแจ้งย้ายออก (ขอบเขตหอและอาคารบังคับด้วย RLS อีกชั้น) */
+async function assertCanManageMoveOut(): Promise<void> {
+  const profileRes = await getCurrentUserProfileAction()
+  const role = profileRes.success ? profileRes.data?.role : null
+  if (role !== "admin" && role !== "staff" && role !== "super_admin") {
+    throw new Error("คุณไม่มีสิทธิ์จัดการการแจ้งย้ายออก")
+  }
+  const { assertSubscriptionActive, getCurrentWorkspaceId } = await import("@/features/subscription/actions")
+  const workspaceId = await getCurrentWorkspaceId()
+  if (workspaceId) await assertSubscriptionActive(workspaceId)
+}
+
+/**
+ * แจ้งย้ายออก — ห้องเข้าคิว "รอดำเนินการคืนเงินประกัน" ทันที ไม่ว่าวันย้ายออกจะเป็นวันนี้หรือล่วงหน้า
+ *
+ * ไม่แตะ lease_end เด็ดขาด: ใช้ตัดสินว่าผู้เช่าอยู่ครบสัญญาหรือไม่ตอนคืนเงินประกัน
+ */
+export async function notifyMoveOut(tenantId: string, roomId: string, moveOutDate: string) {
+  try {
+    if (!isValidDateString(moveOutDate)) {
+      return { success: false, error: "วันที่ย้ายออกไม่ถูกต้อง" }
+    }
+    await assertCanManageMoveOut()
+    const supabase = await createClient()
+
+    // บันทึกวันก่อนเปลี่ยนสถานะ — ถ้าขั้นนี้ล้ม ห้องยังเป็น "มีผู้เช่า" ตามเดิม
+    const { data: tenantRows, error: tenantError } = await supabase
+      .from("tenants")
+      .update({ move_out_date: moveOutDate, updated_at: new Date().toISOString() })
+      .eq("id", tenantId)
+      .eq("room_id", roomId)
+      .select("id")
+
+    if (isMissingMoveOutColumn(tenantError)) {
+      // ยังไม่ได้รัน patch: ย้ายออกวันนี้/ย้อนหลังทำต่อได้เหมือนเดิม แต่ล่วงหน้าจะไม่มีที่เก็บวัน
+      if (moveOutDate > todayInThailand()) {
+        return { success: false, error: "ยังแจ้งย้ายออกล่วงหน้าไม่ได้ กรุณารัน database_patch_add_tenant_move_out_date.sql ก่อน" }
+      }
+    } else if (tenantError) {
+      throw new Error(tenantError.message)
+    } else if (!tenantRows || tenantRows.length === 0) {
+      return { success: false, error: "ไม่พบผู้เช่าในห้องนี้ หรือคุณไม่มีสิทธิ์แก้ไข" }
+    }
+
+    const { data: roomRows, error: roomError } = await supabase
+      .from("rooms")
+      .update({ status: "Pending_Refund", updated_at: new Date().toISOString() })
+      .eq("id", roomId)
+      .select("id")
+    if (roomError) throw new Error(roomError.message)
+    if (!roomRows || roomRows.length === 0) {
+      return { success: false, error: "ไม่พบห้องพักนี้ หรือคุณไม่มีสิทธิ์แก้ไข" }
+    }
+
+    return { success: true }
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "เกิดข้อผิดพลาดในการแจ้งย้ายออก" }
+  }
+}
+
+/** ยกเลิกการแจ้งย้ายออก — ห้องกลับเป็น "มีผู้เช่า" และล้างวันย้ายออกที่แจ้งไว้ */
+export async function cancelMoveOutNotice(tenantId: string, roomId: string) {
+  try {
+    await assertCanManageMoveOut()
+    const supabase = await createClient()
+
+    const { data: roomRows, error: roomError } = await supabase
+      .from("rooms")
+      .update({ status: "occupied", updated_at: new Date().toISOString() })
+      .eq("id", roomId)
+      .eq("status", "Pending_Refund")
+      .select("id")
+    if (roomError) throw new Error(roomError.message)
+    if (!roomRows || roomRows.length === 0) {
+      return { success: false, error: "ห้องนี้ไม่ได้อยู่ในสถานะแจ้งย้ายออก หรือคุณไม่มีสิทธิ์แก้ไข" }
+    }
+
+    // วันที่ค้างอยู่ไม่มีผลเมื่อห้องไม่ใช่ Pending_Refund จึงไม่ทำให้การยกเลิกล้ม
+    const { error: tenantError } = await supabase
+      .from("tenants")
+      .update({ move_out_date: null, updated_at: new Date().toISOString() })
+      .eq("id", tenantId)
+    if (tenantError && !isMissingMoveOutColumn(tenantError)) {
+      console.warn("[cancelMoveOutNotice] ล้างวันย้ายออกไม่สำเร็จ:", tenantError.message)
+    }
+
+    return { success: true }
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : "เกิดข้อผิดพลาดในการยกเลิกการแจ้งย้ายออก" }
   }
 }
 

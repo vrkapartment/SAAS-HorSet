@@ -1,6 +1,7 @@
 "use server"
 
 import { createClient } from "@/lib/supabase/server"
+import { fetchMoveOutRows } from "@/features/room/move-out"
 import type { SupabaseClient } from "@supabase/supabase-js"
 import { applyTransferHistory, type RoomTenantEntry, type TenantTransferRow } from "@/features/tenant/occupancy"
 
@@ -191,6 +192,11 @@ export async function getRooms(workspaceId?: string) {
       }
     }
 
+    // วันย้ายออกที่แจ้งไว้ (มีผลเฉพาะห้องที่สถานะ Pending_Refund)
+    const moveOutByTenant = new Map(
+      (workspaceId ? await fetchMoveOutRows(supabase, workspaceId) : []).map(row => [row.id, row.move_out_date])
+    )
+
     type TenantRow = {
       id: string
       tenant_name: string
@@ -226,6 +232,7 @@ export async function getRooms(workspaceId?: string) {
         lineUserId: tenant ? tenant.line_user_id : null,
         leaseStart: tenant ? tenant.lease_start : null,
         leaseEnd: tenant ? tenant.lease_end : null,
+        moveOutDate: tenant && room.status === "Pending_Refund" ? moveOutByTenant.get(tenant.id) ?? null : null,
         depositPaid: tenant && tenant.deposit_paid !== null && tenant.deposit_paid !== undefined ? Number(tenant.deposit_paid) : null,
         buildingId: room.building_id || null,
         // รหัส/ชื่ออาคาร ใช้กำกับเลขห้องที่ซ้ำกันข้ามอาคาร และประกอบเลขใบกำกับฝั่ง client

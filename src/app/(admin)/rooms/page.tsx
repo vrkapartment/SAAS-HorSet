@@ -67,6 +67,8 @@ import {
   createTenant, 
   deleteTenant, 
   updateTenant,
+  notifyMoveOut,
+  cancelMoveOutNotice,
   getCancelledContracts,
   saveCancelledContract,
   deleteCancelledContract,
@@ -76,6 +78,7 @@ import {
 } from "@/features/tenant/actions"
 import { useWorkspaceData } from "@/context/WorkspaceDataContext"
 import { getFinanceSettings, type FinanceSettings } from "@/features/finance/actions"
+import { isValidDateString, todayInThailand } from "@/features/room/move-out"
 import { calculateDepositProration, checkIfBreakContract, computeStandardDeposit } from "@/features/room/deposit-calculator"
 import { getCurrentUserProfileClient } from "@/features/auth/client"
 import { DEFAULT_STAFF_PERMISSIONS } from "@/features/permissions/types"
@@ -104,6 +107,8 @@ interface RoomItem {
   lineUserId?: string | null
   leaseStart?: string | null
   leaseEnd?: string | null
+  /** วันย้ายออกที่แจ้งไว้ — มีค่าเฉพาะห้องที่รอคืนเงินประกัน */
+  moveOutDate?: string | null
   roomTypeId: string | null
   roomTypeName: string
   waiveElectricMin?: boolean
@@ -304,6 +309,8 @@ function RoomsContent() {
    */
   const [existingBillWarning, setExistingBillWarning] = useState<string | null>(null)
   const [refundCheckoutDate, setRefundCheckoutDate] = useState("")
+  /** รอบบิล (YYYY-MM) ของเลขมิเตอร์ที่โหลดไว้ในหน้าคืนเงินประกัน */
+  const refundCycleRef = useRef("")
   const [refundDeposit, setRefundDeposit] = useState(0)
   const [finalElec, setFinalElec] = useState<number | string>("")
   const [finalWater, setFinalWater] = useState<number | string>("")
@@ -1326,7 +1333,7 @@ function RoomsContent() {
   const handleCheckoutTenantTrigger = () => {
     if (!selectedRoom || !selectedRoom.tenantId) return
     
-    const initialDate = new Date().toISOString().split("T")[0]
+    const initialDate = todayInThailand()
     setCheckoutDate(initialDate)
     
     // เงินประกันจริงที่เก็บจากผู้เช่ารายนี้ (ground truth) — คำนวณสดจาก settings เฉพาะกรณี
@@ -1387,44 +1394,14 @@ function RoomsContent() {
     setCheckoutError(null)
 
     try {
-      // ตรวจสอบว่าเป็นวันย้ายออกล่วงหน้าในอนาคตหรือไม่
-      const d = new Date()
-      const year = d.getFullYear()
-      const month = String(d.getMonth() + 1).padStart(2, '0')
-      const date = String(d.getDate()).padStart(2, '0')
-      const todayStr = `${year}-${month}-${date}`
-
-      const isFutureCheckout = checkoutDate > todayStr
-
-      if (isFutureCheckout) {
-        // 1. ถ้าเป็นการย้ายออกล่วงหน้า ให้ปล่อยผู้เช่าค้างในห้องพักไปก่อน แต่เปลี่ยนวันสิ้นสุดสัญญา (lease_end) เป็นวันที่ย้ายออกจริง
-        const updateRes = await updateTenant(
-          selectedRoom.tenantId,
-          { roomId: selectedRoom.id },
-          selectedRoom.tenantName || "",
-          selectedRoom.tenantPhone || "",
-          selectedRoom.lineUserId || null,
-          selectedRoom.leaseStart || "",
-          checkoutDate
-        )
-        if (updateRes.success) {
-          showToast(t("rooms.toasts.future_checkout_logged").replace("{roomNumber}", selectedRoom.roomNumber), "success")
-          setCheckoutModalOpen(false)
-          await loadData(true)
-        } else {
-          setCheckoutError(updateRes.error || t("rooms.toasts.update_lease_end_error"))
-        }
+      // เข้าคิวรอคืนเงินประกันทันทีทั้งวันนี้และล่วงหน้า — ไม่แตะวันสิ้นสุดสัญญา (ดู features/room/move-out.ts)
+      const res = await notifyMoveOut(selectedRoom.tenantId, selectedRoom.id, checkoutDate)
+      if (res.success) {
+        showToast(t("rooms.toasts.moved_to_pending_refund").replace("{roomNumber}", selectedRoom.roomNumber), "success")
+        setCheckoutModalOpen(false)
+        await loadData(true)
       } else {
-        // 2. ปรับสถานะห้องเป็น Pending_Refund เพื่อรอจัดการคืนเงินประกันปลายงวด
-        const { updateRoomStatus } = await import("@/features/room/actions")
-        const res = await updateRoomStatus(selectedRoom.id, "Pending_Refund")
-        if (res.success) {
-          showToast(t("rooms.toasts.moved_to_pending_refund").replace("{roomNumber}", selectedRoom.roomNumber), "success")
-          setCheckoutModalOpen(false)
-          await loadData(true)
-        } else {
-          setCheckoutError(res.error || t("rooms.toasts.update_room_status_error"))
-        }
+        setCheckoutError(res.error || t("rooms.toasts.update_room_status_error"))
       }
     } catch (err) {
       setCheckoutError(t("rooms.toasts.checkout_error"))
@@ -1444,7 +1421,7 @@ function RoomsContent() {
    * ห้องปลายทางของการย้ายห้อง ค่าน้ำ-ไฟของห้องเดิมจะไม่ถูกยกเข้าบิลใบไหนเลย
    * (qa:db จับได้ แต่กันตั้งแต่ต้นทางดีกว่า)
    *
-   * ปลอดภัยเพราะการแจ้งย้ายออกไม่ได้เขียนอะไรนอกจากสถานะห้อง — ไม่มีบิล ไม่มีสัญญายกเลิก
+   * ปลอดภัยเพราะการแจ้งย้ายออกไม่ได้เขียนอะไรนอกจากสถานะห้องกับวันย้ายออก — ไม่มีบิล ไม่มีสัญญายกเลิก
    * ไม่มีเลขมิเตอร์ถูกบันทึก จนกว่าจะกดยืนยันในหน้าคืนเงินประกัน
    */
   const handleCancelPendingRefund = async (room: RoomItem) => {
@@ -1461,8 +1438,8 @@ function RoomsContent() {
 ข้อมูลผู้เช่าและเงินประกันไม่ถูกแตะต้อง`
     )) return
 
-    const { updateRoomStatus } = await import("@/features/room/actions")
-    const res = await updateRoomStatus(room.id, "occupied")
+    if (!room.tenantId) return
+    const res = await cancelMoveOutNotice(room.tenantId, room.id)
     if (res.success) {
       showToast(`ยกเลิกการแจ้งย้ายออกของห้อง ${room.roomNumber} แล้ว`, "success")
       await loadData(true)
@@ -1476,9 +1453,10 @@ function RoomsContent() {
     setEditingCancelledContractId(null)
     setIsHistoricalBreach(false)
     setRefundingRoom(room)
-    setLoadingMeter(true)
     setRefundError(null)
-    setRefundCheckoutDate(new Date().toISOString().split("T")[0])
+    // ใช้วันที่แจ้งไว้ ถ้าไม่มี (แจ้งไว้ก่อนระบบเก็บวันย้ายออก) ใช้วันนี้
+    const initialDate = room.moveOutDate || todayInThailand()
+    setRefundCheckoutDate(initialDate)
     setIsRentWaived(false)
     
     // ตั้งค่าบริการและค่าเสียหายอื่นเริ่มต้นเป็น "ค่าล้างแอร์" 500 บาท
@@ -1502,6 +1480,21 @@ function RoomsContent() {
     }
     setRefundDeposit(calculatedDeposit)
     
+    await loadRefundCycleContext(room, initialDate)
+    setRefundModalOpen(true)
+  }
+
+  /**
+   * โหลดเลขมิเตอร์ตั้งต้น + คำเตือนบิลซ้ำ ของ "เดือนที่ย้ายออก" (ไม่ใช่เดือนปัจจุบัน)
+   * เรียกตอนเปิดหน้าคืนเงินประกัน และทุกครั้งที่เปลี่ยนวันย้ายออกข้ามเดือน
+   */
+  const loadRefundCycleContext = async (room: RoomItem, dateStr: string) => {
+    const cycle = dateStr.substring(0, 7)
+    refundCycleRef.current = cycle
+    // เปลี่ยนวันเร็ว ๆ อาจได้ผลของเดือนก่อนหน้ากลับมาทีหลัง — ใช้เฉพาะผลของเดือนล่าสุดที่เลือก
+    const isStale = () => refundCycleRef.current !== cycle
+    setLoadingMeter(true)
+
     try {
       // เลขมิเตอร์ "ตั้งต้นของรอบที่ย้ายออก" — ไม่ใช่เลขที่จดล่าสุด
       //
@@ -1509,12 +1502,12 @@ function RoomsContent() {
       // รอบนี้ไปแล้ว เลขนั้นคือ "เลขกลางเดือน" → ค่าน้ำ-ไฟที่หักจากเงินประกันจะนับแค่ช่วง
       // กลางเดือนถึงวันย้ายออก ไม่ใช่ต้นเดือนถึงวันย้ายออก (หักน้อยกว่าที่ผู้เช่าใช้จริง)
       const { getMeterStartForCycle } = await import("@/features/meter/actions")
-      const checkoutCycle = new Date().toISOString().split("T")[0].substring(0, 7)
       const meterRes = await getMeterStartForCycle(
         { roomId: room.id },
-        checkoutCycle,
+        cycle,
         getCookie("horset_current_workspace_id") || undefined
       )
+      if (isStale()) return
 
       if (meterRes.success && meterRes.data) {
         const pElec = meterRes.data.elecStart
@@ -1530,17 +1523,20 @@ function RoomsContent() {
         setFinalWater("")
       }
     } catch (err) {
+      if (isStale()) return
       console.error("Failed to load meter records:", err)
       setPrevElec(0)
       setPrevWater(0)
+      setFinalElec("")
+      setFinalWater("")
     }
 
     // ห้องนี้มีบิลของรอบที่จะย้ายออกอยู่แล้วหรือไม่ (ดูเหตุผลที่ต้องเตือนใน state ด้านบน)
     setExistingBillWarning(null)
     try {
-      const cycle = new Date().toISOString().split("T")[0].substring(0, 7)
       const { getBills } = await import("@/features/billing/actions")
       const billsRes = await getBills(cycle, undefined, getCookie("horset_current_workspace_id") || undefined)
+      if (isStale()) return
       if (billsRes.success && billsRes.data) {
         const mine = billsRes.data.filter((b: { roomId?: string | null }) => b.roomId === room.id)
         if (mine.length > 0) {
@@ -1557,8 +1553,15 @@ function RoomsContent() {
       console.warn("ตรวจบิลของรอบที่ย้ายออกไม่สำเร็จ (ไม่บล็อกการคืนเงินประกัน):", err)
     }
 
-    setLoadingMeter(false)
-    setRefundModalOpen(true)
+    if (!isStale()) setLoadingMeter(false)
+  }
+
+  const handleRefundCheckoutDateChange = (value: string) => {
+    setRefundCheckoutDate(value)
+    if (!refundingRoom || editingCancelledContractId !== null || !isValidDateString(value)) return
+    if (value.substring(0, 7) !== refundCycleRef.current) {
+      void loadRefundCycleContext(refundingRoom, value)
+    }
   }
 
   const handleEditCancelledContract = (c: any) => {
@@ -1624,6 +1627,13 @@ function RoomsContent() {
     let fWater = 0
     
     if (!isHistoricalEdit) {
+      if (loadingMeter) return // กำลังโหลดเลขมิเตอร์ของเดือนที่เพิ่งเลือก
+      if (!isValidDateString(refundCheckoutDate)) {
+        setRefundError(t("rooms.toasts.fill_checkout_date"))
+        return
+      }
+      // ปิดบัญชีแล้วผู้เช่าออกจากระบบทันที เลขมิเตอร์ก็ถือเป็นเลขปิดห้อง — กันกดก่อนวันจริงโดยไม่ตั้งใจ
+      if (refundCheckoutDate > todayInThailand() && !confirm(t("rooms.toasts.confirm_early_refund"))) return
       if (finalElec === "" || finalWater === "") {
         setRefundError(t("rooms.toasts.fill_meter_readings"))
         return
@@ -2475,6 +2485,14 @@ function RoomsContent() {
                             </p>
                             
                             <div className="mt-3.5 pt-3 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-450 dark:text-slate-500 font-semibold space-y-1.5">
+                              {room.moveOutDate && (
+                                <div className="flex justify-between text-purple-600 dark:text-purple-400">
+                                  <span>{room.moveOutDate > todayInThailand() ? "จะย้ายออก:" : "ย้ายออก:"}</span>
+                                  <span className="font-extrabold">
+                                    {new Date(room.moveOutDate).toLocaleDateString(locale === "th" ? "th-TH" : "en-US", { day: "numeric", month: "short", year: "numeric" })}
+                                  </span>
+                                </div>
+                              )}
                               <div className="flex justify-between">
                                 <span>ค่าเช่าเดิม:</span>
                                 <span className="font-bold text-slate-700 dark:text-slate-300">{room.baseRent.toLocaleString()} บ./เดือน</span>
@@ -4475,6 +4493,7 @@ function RoomsContent() {
                 <div className="p-4 rounded-xl bg-purple-500/5 border border-purple-100 dark:border-purple-950/20 text-xs text-purple-700 dark:text-purple-400 leading-relaxed space-y-1">
                   <span className="font-extrabold block">ⓘ ข้อมูลลำดับขั้นตอนการทำงาน:</span>
                   <p>เมื่อกดยืนยันแล้ว ระบบจะยังคงข้อมูลผู้เช่าและเปลี่ยนสถานะห้องพักเป็น <strong className="font-bold">"รอดำเนินการคืนเงินประกัน"</strong> ซึ่งจะถูกย้ายไปแสดงที่บอร์ดด้านบนแยกต่างหาก เพื่อให้แอดมินเข้าไปจดเลขมิเตอร์และเคลียร์ยอดเงินสุทธิอย่างถูกต้องต่อไป</p>
+                  <p>แจ้งล่วงหน้าได้ ระบบจะงดออกบิลปกติตั้งแต่เดือนที่ย้ายออก โดยค่าเช่าและค่าน้ำ-ไฟเดือนนั้นหักจากเงินประกันแทน ส่วนเดือนก่อนหน้ายังออกบิลได้ตามปกติ</p>
                 </div>
 
                 {/* Submission and Action Buttons */}
@@ -4579,7 +4598,7 @@ function RoomsContent() {
                               type="date"
                               required
                               value={refundCheckoutDate}
-                              onChange={(e) => setRefundCheckoutDate(e.target.value)}
+                              onChange={(e) => handleRefundCheckoutDateChange(e.target.value)}
                               className="w-full h-10 px-3 bg-white dark:bg-slate-900 border border-slate-250 dark:border-slate-800 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500/20 focus:border-purple-500 text-xs font-bold text-slate-800 dark:text-slate-100"
                             />
                           </div>
